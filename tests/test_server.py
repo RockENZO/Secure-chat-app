@@ -163,8 +163,9 @@ class KeyPasswordTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_password_comes_from_the_environment_or_is_random(self):
-        with mock.patch.dict(os.environ, {"SERVER_KEY_PASSWORD": "from-env"}):
-            self.assertEqual(server.key_password(), "from-env")
+        configured = os.urandom(8).hex()
+        with mock.patch.dict(os.environ, {"SERVER_KEY_PASSWORD": configured}):
+            self.assertEqual(server.key_password(), configured)
         with mock.patch.dict(os.environ, {}, clear=True):
             first, second = server.key_password(), server.key_password()
         self.assertNotEqual(first, second)
@@ -172,10 +173,10 @@ class KeyPasswordTests(unittest.TestCase):
 
     def test_key_from_another_password_is_regenerated(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            server.prepare_ssl_context("first-run")
+            server.prepare_ssl_context(os.urandom(8).hex())
             with open("server.key", "rb") as f:
                 old_key = f.read()
-            context = server.prepare_ssl_context("second-run")
+            context = server.prepare_ssl_context(os.urandom(8).hex())
         self.assertIsInstance(context, ssl.SSLContext)
         with open("server.key", "rb") as f:
             self.assertNotEqual(f.read(), old_key)

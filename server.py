@@ -20,6 +20,10 @@ import threading
 import stat
 from werkzeug.serving import run_simple  # Import run_simple
 
+WEBSOCKET_HOST = "localhost"
+WEBSOCKET_PORT = 8766
+SSL_KEY_PASSWORD = "your_password_here"
+
 # Group 11
 ## Ge Wang | a1880714
 ## Yong Yue Beh | a1843874
@@ -31,6 +35,10 @@ connected_clients = {}
 # Flask app setup
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
+
+# Limit uploads to 15MB. This has to be set before a request is parsed: setting it
+# inside the upload view left the first upload unlimited.
+app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
 
 UPLOAD_FOLDER = 'uploads'
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -54,9 +62,6 @@ def upload_file():
     filename = sanitize_input(file.filename)
     file_path = os.path.join(UPLOAD_FOLDER, filename)
     
-    # Limit file size to 15MB
-    app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
-
     file.save(file_path)
 
     # Return a URL that points to the uploaded file
@@ -85,7 +90,9 @@ def delete_file(filename):
         return jsonify({"status": "error", "message": "File not found"}), 404
 
 def run_flask():
-    run_simple('localhost', 5001, app, use_reloader=False, use_debugger=True)
+    # The Werkzeug debugger serves an interactive Python console on errors, so it
+    # stays off: anyone who can reach the port and the PIN could run code.
+    run_simple('localhost', 5001, app, use_reloader=False, use_debugger=False)
 
 # WebSocket server setup
 def sanitize_input(input_string):
@@ -156,9 +163,6 @@ def cleanup():
         os.remove(key_file)
     print("SSL/TLS certificates removed.")
 
-# Call the function to generate SSL/TLS certificates
-generate_ssl_certificates("your_password_here")
-
 def load_ssl_context(password):
     ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     with open("server.key", 'rb') as f:
@@ -177,59 +181,101 @@ def load_ssl_context(password):
     
     return ssl_context
 
-ssl_context = load_ssl_context("your_password_here")
-
-async def handle_client(websocket, path):
-    global connected_clients
+async def handle_client(websocket):
     try:
         async for message in websocket:
-            data = json.loads(message)
-            if data['type'] == 'signed_data':
-                if data['data']['type'] == 'hello':
-                    username = sanitize_input(data['data']['username'])
-                    user_id = data['data']['user_id']
-                    public_key_pem = data['data']['public_key']
-                    public_key = serialization.load_pem_public_key(public_key_pem.encode('utf-8'))
-                    fingerprint = get_fingerprint(public_key)
-                    connected_clients[fingerprint] = {
-                        'websocket': websocket,
-                        'username': username,
-                        'user_id': user_id,
-                        'public_key': public_key
-                    }
-                    await broadcast_user_list()
-                elif data['data']['type'] == 'public_chat':
-                    await broadcast_message(data['data']['message'], data['data']['sender'])
-                elif data['data']['type'] == 'private_chat':
-                    recipient = sanitize_input(data['data']['recipient'])
-                    message = sanitize_input(data['data']['message'])
-                    sender = data['data']['sender']
-                    await send_private_message(recipient, message, sender)
-                elif data['data']['type'] == 'file_transfer':
-                    recipient = sanitize_input(data['data']['recipient'])
-                    file_url = data['data']['file_url']
-                    sender = data['data']['sender']
-                    file_name = data['data']['file_name']
-                    await send_file_transfer(recipient, file_url, sender, file_name)
-                    print(f"File transfer from {sender} to {recipient} initiated")  # Generic log message            
-                elif data['data']['type'] == 'list_members':
-                    await send_user_list(websocket)
+            try:
+                data = json.loads(message)
+            except json.JSONDecodeError:
+                # One malformed frame used to end the whole connection.
+                continue
+            if not isinstance(data, dict) or not isinstance(data.get('data'), dict):
+                continue
+            try:
+                await dispatch(websocket, data)
+            except (KeyError, TypeError, ValueError) as e:
+                # A message with missing fields or a bad key is dropped, not fatal.
+                print(f"Ignored malformed message: {type(e).__name__}")
     except websockets.ConnectionClosed:
-        fingerprint = None
-        for fp, client in connected_clients.items():
-            if client['websocket'] == websocket:
-                fingerprint = fp
-                break
-        if fingerprint:
-            del connected_clients[fingerprint]
+        pass
+    finally:
+        # A client that closes cleanly ends the loop without an exception, so the
+        # cleanup has to run here. It used to run only on ConnectionClosed, which
+        # left the client listed after a normal disconnect.
+        if remove_client(websocket):
+            await broadcast_user_list()
+
+async def dispatch(websocket, data):
+    if data.get('type') == 'signed_data':
+        if data['data']['type'] == 'hello':
+            username = sanitize_input(data['data']['username'])
+            user_id = data['data']['user_id']
+            public_key_pem = data['data']['public_key']
+            public_key = serialization.load_pem_public_key(public_key_pem.encode('utf-8'))
+            fingerprint = get_fingerprint(public_key)
+            connected_clients[fingerprint] = {
+                'websocket': websocket,
+                'username': username,
+                'user_id': user_id,
+                'public_key': public_key
+            }
+            await broadcast_user_list()
+        elif data['data']['type'] == 'public_chat':
+            await broadcast_message(data['data']['message'], data['data']['sender'])
+        elif data['data']['type'] == 'private_chat':
+            recipient = sanitize_input(data['data']['recipient'])
+            message = sanitize_input(data['data']['message'])
+            sender = data['data']['sender']
+            await send_private_message(recipient, message, sender)
+        elif data['data']['type'] == 'file_transfer':
+            recipient = sanitize_input(data['data']['recipient'])
+            file_url = data['data']['file_url']
+            sender = data['data']['sender']
+            file_name = data['data']['file_name']
+            await send_file_transfer(recipient, file_url, sender, file_name)
+            print(f"File transfer from {sender} to {recipient} initiated")  # Generic log message            
+        elif data['data']['type'] == 'list_members':
+            await send_user_list(websocket)
+
+def remove_client(websocket):
+    """Forget every entry for this connection. Returns True if one was removed."""
+    stale = [fp for fp, client in connected_clients.items() if client['websocket'] is websocket]
+    for fp in stale:
+        del connected_clients[fp]
+    return bool(stale)
+
+async def send_to_all(payload):
+    """Send to every listed client and drop the ones whose connection is closed.
+
+    A closed connection must not raise out of here: the exception used to reach the
+    handler of the client who triggered the broadcast, which then removed that
+    (still connected) client instead of the closed one.
+    """
+    text = json.dumps(payload)
+    closed = []
+    for client in list(connected_clients.values()):
+        try:
+            await client['websocket'].send(text)
+        except websockets.ConnectionClosed:
+            closed.append(client['websocket'])
+    for websocket in closed:
+        remove_client(websocket)
+    return bool(closed)
+
+async def send_to(websocket, payload):
+    """Send to one client; if its connection is closed, drop it, not the sender."""
+    try:
+        await websocket.send(json.dumps(payload))
+    except websockets.ConnectionClosed:
+        if remove_client(websocket):
             await broadcast_user_list()
 
 async def broadcast_message(message, sender):
-    for client in connected_clients.values():
-        await client['websocket'].send(json.dumps({
-            'type': 'chat_message',
-            'message': f"[Public] {sender}: {message}"
-        }))
+    if await send_to_all({
+        'type': 'chat_message',
+        'message': f"[Public] {sender}: {message}"
+    }):
+        await broadcast_user_list()
 
 async def send_private_message(recipient, message, sender):
     recipient_fingerprint = None
@@ -239,10 +285,10 @@ async def send_private_message(recipient, message, sender):
             break
 
     if recipient_fingerprint and recipient_fingerprint in connected_clients:
-        await connected_clients[recipient_fingerprint]['websocket'].send(json.dumps({
+        await send_to(connected_clients[recipient_fingerprint]['websocket'], {
             'type': 'chat_message',
             'message': f"[Private] {sender}: {message}"
-        }))
+        })
         print(f"{sender} sent a private message to {recipient}")  # Generic log message
     else:
         print(f"Recipient {recipient} not found")  # Debugging statement
@@ -255,12 +301,12 @@ async def send_file_transfer(recipient, file_url, sender, file_name):
             break
 
     if recipient_fingerprint and recipient_fingerprint in connected_clients:
-        await connected_clients[recipient_fingerprint]['websocket'].send(json.dumps({
+        await send_to(connected_clients[recipient_fingerprint]['websocket'], {
             'type': 'file_transfer',
             'file_url': file_url,
             'sender': sender,
             'file_name': file_name
-        }))
+        })
     else:
         print(f"Recipient {recipient} not found")  # Debugging statement
 
@@ -272,12 +318,11 @@ async def send_user_list(websocket):
     }))
 
 async def broadcast_user_list():
-    users = [{"username": client['username'], "user_id": client['user_id']} for client in connected_clients.values()]
-    for client in connected_clients.values():
-        await client['websocket'].send(json.dumps({
-            'type': 'user_list',
-            'users': users
-        }))
+    # Each pass sends the list without the clients the previous pass found closed.
+    while True:
+        users = [{"username": client['username'], "user_id": client['user_id']} for client in connected_clients.values()]
+        if not await send_to_all({'type': 'user_list', 'users': users}):
+            return
 
 def get_fingerprint(public_key):
     public_bytes = public_key.public_bytes(
@@ -288,24 +333,32 @@ def get_fingerprint(public_key):
     digest.update(public_bytes)
     return base64.b64encode(digest.finalize()).decode('utf-8')
 
-start_server = websockets.serve(handle_client, "localhost", 8766, ssl=ssl_context)
+async def serve(ssl_context):
+    loop = asyncio.get_running_loop()
+    stop = loop.create_future()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set_result, None)
+        except (NotImplementedError, RuntimeError):
+            pass  # Windows: Ctrl+C still raises KeyboardInterrupt.
+    async with websockets.serve(handle_client, WEBSOCKET_HOST, WEBSOCKET_PORT, ssl=ssl_context):
+        print(f"WebSocket server listening on wss://{WEBSOCKET_HOST}:{WEBSOCKET_PORT}")
+        await stop
 
-loop = asyncio.get_event_loop()
+def main():
+    generate_ssl_certificates(SSL_KEY_PASSWORD)
+    ssl_context = load_ssl_context(SSL_KEY_PASSWORD)
 
-# Register signal handlers for graceful shutdown
-def signal_handler(signal, frame):
-    loop.stop()
-    cleanup()
+    # Run Flask in a daemon thread so it ends with the WebSocket server.
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
 
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
+    try:
+        asyncio.run(serve(ssl_context))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cleanup()
 
-# Run Flask server in a separate thread
-flask_thread = threading.Thread(target=run_flask)
-flask_thread.start()
-
-try:
-    loop.run_until_complete(start_server)
-    loop.run_forever()
-finally:
-    cleanup()
+if __name__ == "__main__":
+    main()

@@ -17,7 +17,7 @@ clients = {}
 public_keys = {}
 counters = {}
 
-async def handler(websocket, path):
+async def handler(websocket):
     try:
         async for message in websocket:
             data = json.loads(message)
@@ -68,7 +68,8 @@ async def handle_disconnect(websocket):
 async def notify_all(message):
     if clients:
         websockets_to_remove = []
-        for client_websocket in clients:
+        # Iterate over a copy: other connections can join or leave while we await.
+        for client_websocket in list(clients):
             try:
                 await client_websocket.send(json.dumps({"type": "chat_message", "message": message}))
             except websockets.ConnectionClosed:
@@ -80,7 +81,7 @@ async def notify_all(message):
 async def broadcast_user_list():
     user_list = list(clients.values())
     if clients:
-        for client_websocket in clients:
+        for client_websocket in list(clients):
             try:
                 await client_websocket.send(json.dumps({"type": "user_list", "users": user_list}))
             except websockets.ConnectionClosed:
@@ -110,18 +111,22 @@ def verify_message(data, websocket):
         print(f"Verification failed for {clients.get(websocket, 'Unknown User')}: {e}")
     return False
 
-ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ssl_context.load_cert_chain(certfile="cert.pem", keyfile="key.pem")
+async def main():
+    ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ssl_context.load_cert_chain(certfile="cert.pem", keyfile="key.pem")
+    async with websockets.serve(
+        handler,
+        "localhost",
+        8766,
+        ssl=ssl_context,
+        ping_interval=20,
+        ping_timeout=20
+    ):
+        print("Server started, listening on wss://localhost:8766")
+        await asyncio.get_running_loop().create_future()  # run forever
 
-start_server = websockets.serve(
-    handler,
-    "localhost",
-    8766,
-    ssl=ssl_context,
-    ping_interval=20,
-    ping_timeout=20
-)
-
-asyncio.get_event_loop().run_until_complete(start_server)
-print("Server started, listening on wss://localhost:8766")
-asyncio.get_event_loop().run_forever()
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

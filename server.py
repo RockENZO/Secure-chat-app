@@ -18,11 +18,12 @@ from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 import threading
 import stat
+import secrets
+from cryptography.exceptions import InvalidTag
 from werkzeug.serving import run_simple  # Import run_simple
 
 WEBSOCKET_HOST = "localhost"
 WEBSOCKET_PORT = 8766
-SSL_KEY_PASSWORD = "your_password_here"
 
 # Group 11
 ## Ge Wang | a1880714
@@ -345,9 +346,30 @@ async def serve(ssl_context):
         print(f"WebSocket server listening on wss://{WEBSOCKET_HOST}:{WEBSOCKET_PORT}")
         await stop
 
+def key_password():
+    """The password that encrypts server.key on disk.
+
+    It used to be a fixed string written in this file, so the
+    encryption protected nothing. Set SERVER_KEY_PASSWORD to keep a certificate
+    across runs; otherwise each run uses a random password, which is enough
+    because the certificate is created at start and removed at exit.
+    """
+    return os.environ.get("SERVER_KEY_PASSWORD") or secrets.token_urlsafe(32)
+
+def prepare_ssl_context(password):
+    generate_ssl_certificates(password)
+    try:
+        return load_ssl_context(password)
+    except InvalidTag:
+        # A certificate left by a run that used another password (for example one
+        # that was killed before cleanup) cannot be decrypted: make a new one.
+        print("Existing server.key was encrypted with another password; regenerating it.")
+        cleanup()
+        generate_ssl_certificates(password)
+        return load_ssl_context(password)
+
 def main():
-    generate_ssl_certificates(SSL_KEY_PASSWORD)
-    ssl_context = load_ssl_context(SSL_KEY_PASSWORD)
+    ssl_context = prepare_ssl_context(key_password())
 
     # Run Flask in a daemon thread so it ends with the WebSocket server.
     flask_thread = threading.Thread(target=run_flask, daemon=True)

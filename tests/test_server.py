@@ -4,11 +4,16 @@ TLS and the Flask upload server are left out: importing server.py no longer star
 anything, and handle_client is served here on a free port without TLS.
 """
 import asyncio
+import contextlib
+import io
 import json
 import os
+import shutil
+import ssl
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import websockets
 from cryptography.hazmat.primitives import serialization
@@ -141,10 +146,40 @@ class FlaskConfigTests(unittest.TestCase):
     def test_oversized_upload_is_rejected(self):
         client = server.app.test_client()
         body = b"x" * (15 * 1024 * 1024 + 1)
-        import io
         response = client.post("/upload", data={"file": (io.BytesIO(body), "big.txt")},
                                content_type="multipart/form-data")
         self.assertEqual(response.status_code, 413)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class KeyPasswordTests(unittest.TestCase):
+    def setUp(self):
+        self.cwd = os.getcwd()
+        self.tmp = tempfile.TemporaryDirectory()
+        os.chdir(self.tmp.name)
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        self.tmp.cleanup()
+
+    def test_password_comes_from_the_environment_or_is_random(self):
+        with mock.patch.dict(os.environ, {"SERVER_KEY_PASSWORD": "from-env"}):
+            self.assertEqual(server.key_password(), "from-env")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            first, second = server.key_password(), server.key_password()
+        self.assertNotEqual(first, second)
+        self.assertGreaterEqual(len(first), 32)
+
+    def test_key_from_another_password_is_regenerated(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            server.prepare_ssl_context("first-run")
+            with open("server.key", "rb") as f:
+                old_key = f.read()
+            context = server.prepare_ssl_context("second-run")
+        self.assertIsInstance(context, ssl.SSLContext)
+        with open("server.key", "rb") as f:
+            self.assertNotEqual(f.read(), old_key)
+        self.assertFalse(os.path.exists("temp_server.key"))
 
 
 if __name__ == "__main__":

@@ -53,6 +53,9 @@ python client.py
 
 Press Ctrl+C to stop the server. It removes the certificate it created.
 
+The server encrypts its private key on disk with `SERVER_KEY_PASSWORD` when that variable is set, and with a random
+password for each run otherwise.
+
 ## Tests
 ```bash
 python -m unittest discover -s tests -v

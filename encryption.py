@@ -1,6 +1,6 @@
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import serialization, hashes
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import base64
 import os
 
@@ -19,11 +19,15 @@ def generate_rsa_keypair():
     return private_key, public_key
 
 def encrypt_message(message, recipient_public_key):
+    """Encrypt ``message`` for one recipient as in the README's chat format.
+
+    Returns base64 ``(chat, iv, symm_key)``. ``chat`` is the AES-GCM ciphertext
+    followed by its 16-byte authentication tag. The tag used to be dropped, so
+    ``decrypt_message`` could never verify (and always failed on) a message.
+    """
     aes_key = os.urandom(32)
-    iv = os.urandom(16)
-    cipher = Cipher(algorithms.AES(aes_key), modes.GCM(iv))
-    encryptor = cipher.encryptor()
-    encrypted_message = encryptor.update(message.encode()) + encryptor.finalize()
+    iv = os.urandom(16)  # IV length fixed by the protocol section of the README
+    encrypted_message = AESGCM(aes_key).encrypt(iv, message.encode(), None)
 
     encrypted_aes_key = recipient_public_key.encrypt(
         aes_key,
@@ -37,6 +41,7 @@ def encrypt_message(message, recipient_public_key):
     return base64.b64encode(encrypted_message).decode('utf-8'), base64.b64encode(iv).decode('utf-8'), base64.b64encode(encrypted_aes_key).decode('utf-8')
 
 def decrypt_message(data, private_key):
+    """Decrypt a chat produced by ``encrypt_message`` (first entry of ``symm_keys``)."""
     iv = base64.b64decode(data['data']['iv'])
     encrypted_aes_key = base64.b64decode(data['data']['symm_keys'][0])
     encrypted_message = base64.b64decode(data['data']['chat'])
@@ -50,8 +55,6 @@ def decrypt_message(data, private_key):
         )
     )
 
-    cipher = Cipher(algorithms.AES(aes_key), modes.GCM(iv))
-    decryptor = cipher.decryptor()
-    decrypted_message = decryptor.update(encrypted_message) + decryptor.finalize()
-
-    return decrypted_message.decode()
+    # Raises cryptography.exceptions.InvalidTag if the ciphertext, IV or tag
+    # was altered, or the key does not match.
+    return AESGCM(aes_key).decrypt(iv, encrypted_message, None).decode()

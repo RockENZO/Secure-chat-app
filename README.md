@@ -62,6 +62,8 @@ python -m unittest discover -s tests -v
 ```
 The tests serve the WebSocket handler from `server.py` on a free local port, without TLS, and check
 how it handles disconnects and malformed frames. They do not start the GUI client.
+`tests/test_encryption.py` checks the chat encryption helpers in `encryption.py`: round trip, wire format, and
+rejection of a tampered ciphertext or IV.
 
 ## Definitions
 - **User** A user has a key pair. Each user connects to one server at a time.
@@ -124,7 +126,12 @@ This message is sent when first connecting to a server to establish your public 
 ```
 
 ### Chat
-Sent when a user wants to send a chat message to another user[s]. Chat messages are end-to-end encrypted.
+Sent when a user wants to send a chat message to another user[s]. In the protocol, chat messages are end-to-end encrypted.
+
+> **Implementation status:** neither client sends this `chat` message yet. The private chat in `client.py` sends a signed
+> `private_chat` message whose text is plaintext inside the TLS connection, so the server can read it. `encryption.py`
+> implements the encryption below (`encrypt_message` / `decrypt_message`, tested in `tests/test_encryption.py`) but is
+> not called by either client.
 
 ```JSON
 {
@@ -137,7 +144,7 @@ Sent when a user wants to send a chat message to another user[s]. Chat messages 
         "symm_keys": [
             "<Base64 encoded AES key, encrypted with each recipient's public RSA key>",
         ],
-        "chat": "<Base64 encoded AES encrypted segment>"
+        "chat": "<Base64 encoded AES-GCM ciphertext followed by its 16-byte authentication tag>"
     }
 }
 
@@ -299,4 +306,5 @@ Signing and verification also uses RSA. It shares the same keys as encryption/de
 Symmetric encryption is performed with AES in GCM mode.
 - Initialisation vector (IV) = 16 bytes (Must be randomly generated)
 - Additional/associated data = not used (empty).
-- Key length: 32 bytes (128 bits)
+- Key length: 32 bytes (256 bits)
+- Authentication tag: 16 bytes, appended to the ciphertext

@@ -14,12 +14,13 @@ from datetime import datetime
 import ssl
 import signal
 import re
+import unicodedata
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 import threading
 import stat
 import secrets
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidSignature, InvalidTag, UnsupportedAlgorithm
 from werkzeug.serving import run_simple  # Import run_simple
 
 WEBSOCKET_HOST = "localhost"
@@ -32,6 +33,10 @@ WEBSOCKET_PORT = 8766
 ## Mustafa Jamale | a1863981
 
 connected_clients = {}
+
+# Highest counter accepted from each public key fingerprint. Kept after a disconnect,
+# so a recorded hello cannot be replayed on a new connection.
+last_counters = {}
 
 # Flask app setup
 app = Flask(__name__)
@@ -206,37 +211,101 @@ async def handle_client(websocket):
         if remove_client(websocket):
             await broadcast_user_list()
 
+def signature_is_valid(public_key, data):
+    """Check the client's RSA-PSS signature over the JSON ``data`` plus the counter."""
+    message = json.dumps(data['data']) + str(data['counter'])
+    try:
+        public_key.verify(
+            base64.b64decode(data['signature']),
+            message.encode(),
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
+            hashes.SHA256()
+        )
+    except InvalidSignature:
+        return False
+    return True
+
+def accept_signed(public_key, fingerprint, data):
+    """True if the message is signed by this key and its counter was not used before."""
+    counter = data['counter']
+    if type(counter) is not int or counter <= last_counters.get(fingerprint, -1):
+        return False
+    if not signature_is_valid(public_key, data):
+        return False
+    last_counters[fingerprint] = counter
+    return True
+
+def find_client(websocket):
+    """Return ``(fingerprint, client)`` registered on this connection, or ``(None, None)``."""
+    for fingerprint, client in connected_clients.items():
+        if client['websocket'] is websocket:
+            return fingerprint, client
+    return None, None
+
+def name_key(username):
+    """Names that look the same to a reader (case, spacing, width) compare equal."""
+    return ' '.join(unicodedata.normalize('NFKC', username).casefold().split())
+
+async def handle_hello(websocket, data):
+    username = sanitize_input(data['data']['username'])
+    user_id = data['data']['user_id']
+    try:
+        public_key = serialization.load_pem_public_key(data['data']['public_key'].encode('utf-8'))
+    except UnsupportedAlgorithm:
+        raise ValueError("unsupported public key")
+    if not isinstance(public_key, rsa.RSAPublicKey):
+        raise ValueError("not an RSA public key")
+    fingerprint = get_fingerprint(public_key)
+    if find_client(websocket)[1] is not None or not accept_signed(public_key, fingerprint, data):
+        print("Ignored hello: already registered, bad signature or reused counter")
+        return
+    taken = any(fp != fingerprint and name_key(client['username']) == name_key(username)
+                for fp, client in connected_clients.items())
+    if taken or not name_key(username):
+        # Messages are labelled with the username, so two users must not share one.
+        await websocket.send(json.dumps({
+            'type': 'chat_message',
+            'message': "[Server] That username is empty or already in use. Reconnect with another one."
+        }))
+        await websocket.close()
+        return
+    connected_clients[fingerprint] = {
+        'websocket': websocket,
+        'username': username,
+        'user_id': user_id,
+        'public_key': public_key
+    }
+    await broadcast_user_list()
+
 async def dispatch(websocket, data):
-    if data.get('type') == 'signed_data':
-        if data['data']['type'] == 'hello':
-            username = sanitize_input(data['data']['username'])
-            user_id = data['data']['user_id']
-            public_key_pem = data['data']['public_key']
-            public_key = serialization.load_pem_public_key(public_key_pem.encode('utf-8'))
-            fingerprint = get_fingerprint(public_key)
-            connected_clients[fingerprint] = {
-                'websocket': websocket,
-                'username': username,
-                'user_id': user_id,
-                'public_key': public_key
-            }
-            await broadcast_user_list()
-        elif data['data']['type'] == 'public_chat':
-            await broadcast_message(data['data']['message'], data['data']['sender'])
-        elif data['data']['type'] == 'private_chat':
-            recipient = sanitize_input(data['data']['recipient'])
-            message = sanitize_input(data['data']['message'])
-            sender = data['data']['sender']
-            await send_private_message(recipient, message, sender)
-        elif data['data']['type'] == 'file_transfer':
-            recipient = sanitize_input(data['data']['recipient'])
-            file_url = data['data']['file_url']
-            sender = data['data']['sender']
-            file_name = data['data']['file_name']
-            await send_file_transfer(recipient, file_url, sender, file_name)
-            print(f"File transfer from {sender} to {recipient} initiated")  # Generic log message            
-        elif data['data']['type'] == 'list_members':
-            await send_user_list(websocket)
+    if data.get('type') != 'signed_data':
+        return
+    if data['data']['type'] == 'hello':
+        await handle_hello(websocket, data)
+        return
+
+    # Everything after hello must be signed by the key this connection registered.
+    fingerprint, client = find_client(websocket)
+    if client is None or not accept_signed(client['public_key'], fingerprint, data):
+        print("Ignored message: not registered, bad signature or reused counter")
+        return
+    # The sender shown to others is the registered user, not the name in the message:
+    # a valid signature proves which key signed, not that the claimed name is theirs.
+    sender = client['username']
+    if data['data']['type'] == 'public_chat':
+        await broadcast_message(data['data']['message'], sender)
+    elif data['data']['type'] == 'private_chat':
+        recipient = sanitize_input(data['data']['recipient'])
+        message = sanitize_input(data['data']['message'])
+        await send_private_message(recipient, message, sender)
+    elif data['data']['type'] == 'file_transfer':
+        recipient = sanitize_input(data['data']['recipient'])
+        file_url = data['data']['file_url']
+        file_name = data['data']['file_name']
+        await send_file_transfer(recipient, file_url, sender, file_name)
+        print(f"File transfer from {sender} to {recipient} initiated")  # Generic log message
+    elif data['data']['type'] == 'list_members':
+        await send_user_list(websocket)
 
 def remove_client(websocket):
     """Forget every entry for this connection. Returns True if one was removed."""

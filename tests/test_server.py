@@ -4,6 +4,7 @@ TLS and the Flask upload server are left out: importing server.py no longer star
 anything, and handle_client is served here on a free port without TLS.
 """
 import asyncio
+import base64
 import contextlib
 import io
 import json
@@ -16,8 +17,8 @@ import unittest
 from unittest import mock
 
 import websockets
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -32,20 +33,62 @@ finally:
     os.chdir(_cwd)
 
 
-def public_pem():
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+# client.py only needs tkinter to draw its window, and CI has no display or Tk.
+with mock.patch.dict(sys.modules, {name: mock.MagicMock() for name in (
+        "tkinter", "tkinter.scrolledtext", "tkinter.ttk", "tkinter.simpledialog",
+        "tkinter.filedialog")}):
+    import client
+
+
+def public_pem(key):
     return key.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
     ).decode()
 
 
-def signed(data):
-    return json.dumps({"type": "signed_data", "data": data, "counter": 0, "signature": ""})
+class User:
+    """Signs messages the way the README and client.py do."""
+
+    def __init__(self, name):
+        self.name = name
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.counter = 0
+
+    def signed(self, data, counter=None, key=None):
+        if counter is None:
+            counter = self.counter
+            self.counter += 1
+        signature = (key or self.key).sign(
+            (json.dumps(data) + str(counter)).encode(),
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
+        return json.dumps({"type": "signed_data", "data": data, "counter": counter,
+                           "signature": base64.b64encode(signature).decode()})
+
+    def hello(self, **kwargs):
+        return self.signed({"type": "hello", "username": self.name, "user_id": self.name + "-id",
+                            "public_key": public_pem(self.key)}, **kwargs)
+
+    def chat(self, message, sender=None, **kwargs):
+        return self.signed({"type": "public_chat", "message": message,
+                            "sender": sender or self.name}, **kwargs)
 
 
 class ServerConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         server.connected_clients.clear()
+        server.last_counters.clear()
+        self.handled = 0
+        dispatch = server.dispatch
+
+        async def counted(websocket, data):
+            try:
+                await dispatch(websocket, data)
+            finally:
+                self.handled += 1
+
+        patcher = mock.patch.object(server, "dispatch", counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.server = await websockets.serve(server.handle_client, "localhost", 0)
         port = self.server.sockets[0].getsockname()[1]
         self.uri = f"ws://localhost:{port}"
@@ -57,8 +100,8 @@ class ServerConnectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def join(self, name):
         ws = await websockets.connect(self.uri)
-        await ws.send(signed({"type": "hello", "username": name, "user_id": name + "-id",
-                              "public_key": public_pem()}))
+        user = ws.user = User(name)
+        await ws.send(user.hello())
         for _ in range(200):
             if name in self.listed():
                 return ws
@@ -105,7 +148,7 @@ class ServerConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_broadcast_to_a_closed_client_keeps_the_sender(self):
         alice = await self.join("alice")
         self.add_dead_client("bob")
-        await alice.send(signed({"type": "public_chat", "message": "hi", "sender": "alice"}))
+        await alice.send(alice.user.chat("hi"))
         chat = await self.next_of_type(alice, "chat_message")
         self.assertEqual(chat["message"], "[Public] alice: hi")
         await self.until_listed("alice")
@@ -116,11 +159,11 @@ class ServerConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_message_to_a_closed_client_keeps_the_sender(self):
         alice = await self.join("alice")
         self.add_dead_client("bob")
-        await alice.send(signed({"type": "private_chat", "recipient": "bob",
+        await alice.send(alice.user.signed({"type": "private_chat", "recipient": "bob",
                                  "message": "hi", "sender": "alice"}))
         await self.until_listed("alice")
         # alice's connection still works.
-        await alice.send(signed({"type": "list_members"}))
+        await alice.send(alice.user.signed({"type": "list_members"}))
         users = await self.next_of_type(alice, "user_list")
         self.assertEqual([u["username"] for u in users["users"]], ["alice"])
         await alice.close()
@@ -128,15 +171,128 @@ class ServerConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_malformed_frames_do_not_end_the_connection(self):
         alice = await self.join("alice")
         for frame in ["not json", "[]", json.dumps({"type": "signed_data", "data": "x"}),
-                      signed({}),
-                      signed({"type": "hello", "username": "x", "user_id": "x",
-                              "public_key": "not a key"})]:
+                      alice.user.signed({}),
+                      alice.user.signed({"type": "hello", "username": "x", "user_id": "x",
+                                         "public_key": "not a key"})]:
             await alice.send(frame)
-        await alice.send(signed({"type": "public_chat", "message": "still here", "sender": "alice"}))
+        await alice.send(alice.user.chat("still here"))
         chat = await self.next_of_type(alice, "chat_message")
         self.assertEqual(chat["message"], "[Public] alice: still here")
         self.assertEqual(self.listed(), ["alice"])
         await alice.close()
+
+
+    async def send_handled(self, ws, frame):
+        """Send a frame and wait until the server has finished handling it."""
+        before = self.handled
+        await ws.send(frame)
+        for _ in range(200):
+            if self.handled > before:
+                return
+            await asyncio.sleep(0.01)
+        self.fail("frame was not handled")
+
+    async def only_chat(self, listener, *frames):
+        """Send (websocket, frame) pairs, then return every chat ``listener`` got."""
+        for ws, frame in frames:
+            await self.send_handled(ws, frame)
+        await listener.send(listener.user.chat("end"))
+        chats = []
+        while not chats or not chats[-1].endswith(": end"):
+            chats.append((await self.next_of_type(listener, "chat_message"))["message"])
+        return chats[:-1]
+
+    async def test_unsigned_forged_and_altered_messages_are_dropped(self):
+        alice, mallory = await self.join("alice"), await self.join("mallory")
+        unsigned = json.dumps({"type": "signed_data", "counter": 50, "signature": "",
+                               "data": {"type": "public_chat", "message": "a", "sender": "alice"}})
+        wrong_key = mallory.user.chat("b", counter=51, key=alice.user.key)
+        altered = json.loads(mallory.user.chat("c", counter=52))
+        altered["data"]["message"] = "changed"
+        bad_counter = json.loads(mallory.user.chat("d", counter=53))
+        bad_counter["counter"] = 54
+        chats = await self.only_chat(
+            alice, (mallory, unsigned), (mallory, wrong_key),
+            (mallory, json.dumps(altered)), (mallory, json.dumps(bad_counter)))
+        self.assertEqual(chats, [])
+        # A rejected message must not use up the sender's counter.
+        self.assertEqual(await self.only_chat(alice, (mallory, mallory.user.chat("ok"))),
+                         ["[Public] mallory: ok"])
+        await alice.close()
+        await mallory.close()
+
+    async def test_sender_is_the_registered_user_not_the_claimed_name(self):
+        alice, mallory = await self.join("alice"), await self.join("mallory")
+        public = mallory.user.chat("hi", sender="alice")
+        private = mallory.user.signed({"type": "private_chat", "recipient": "alice",
+                                       "message": "hi", "sender": "bob"})
+        chats = await self.only_chat(alice, (mallory, public), (mallory, private))
+        self.assertEqual(chats, ["[Public] mallory: hi", "[Private] mallory: hi"])
+        await alice.close()
+        await mallory.close()
+
+    async def test_replayed_message_is_dropped(self):
+        alice, bob = await self.join("alice"), await self.join("bob")
+        frame = bob.user.chat("pay 5")
+        self.assertEqual(await self.only_chat(alice, (bob, frame), (bob, frame)),
+                         ["[Public] bob: pay 5"])
+        await alice.close()
+        await bob.close()
+
+    async def test_replayed_hello_cannot_register_after_a_disconnect(self):
+        bob = User("bob")
+        frame = bob.hello()
+        first = await websockets.connect(self.uri)
+        await first.send(frame)
+        await self.until_listed("bob")
+        await first.close()
+        await self.until_listed()
+        replay = await websockets.connect(self.uri)
+        await self.send_handled(replay, frame)
+        self.assertEqual(self.listed(), [])
+        # The real user reconnects with the same key and the next counter.
+        await replay.send(bob.hello())
+        await self.until_listed("bob")
+        await replay.close()
+
+    async def test_messages_before_hello_are_dropped(self):
+        alice = await self.join("alice")
+        stranger = await websockets.connect(self.uri)
+        self.assertEqual(await self.only_chat(alice, (stranger, User("x").chat("hi"))), [])
+        await stranger.close()
+        await alice.close()
+
+    async def test_hello_signed_by_another_key_or_with_a_non_rsa_key_is_refused(self):
+        bob, other = User("bob"), User("other")
+        ws = await websockets.connect(self.uri)
+        await self.send_handled(ws, bob.hello(key=other.key))
+        ec_key = ec.generate_private_key(ec.SECP256R1())
+        await self.send_handled(ws, bob.signed({
+            "type": "hello", "username": "bob", "user_id": "1", "public_key": public_pem(ec_key)}))
+        self.assertEqual(self.listed(), [])
+        await ws.close()
+
+    async def test_a_name_in_use_is_refused_and_keeps_the_first_user(self):
+        alice = await self.join("alice")
+        for name in ("alice", " ALICE ", "\uff41lice", "!!"):
+            with self.subTest(name=name):
+                ws = await websockets.connect(self.uri)
+                await ws.send(User(name).hello())
+                refusal = await self.next_of_type(ws, "chat_message")
+                self.assertIn("already in use", refusal["message"])
+                await asyncio.wait_for(ws.wait_closed(), 2)
+                self.assertEqual(self.listed(), ["alice"])
+        await alice.close()
+
+    async def test_messages_signed_by_client_py_are_accepted(self):
+        gui = client.ChatGUI.__new__(client.ChatGUI)
+        gui.username, gui.user_id = "carol", "carol-id"
+        gui.websocket = await websockets.connect(self.uri)
+        await gui.send_hello()
+        await gui.send_chat("caf\u00e9")
+        chat = await self.next_of_type(gui.websocket, "chat_message")
+        self.assertEqual(chat["message"], "[Public] carol: caf\u00e9")
+        await gui.websocket.close()
 
 
 class FlaskConfigTests(unittest.TestCase):

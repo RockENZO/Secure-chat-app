@@ -61,7 +61,8 @@ password for each run otherwise.
 python -m unittest discover -s tests -v
 ```
 The tests serve the WebSocket handler from `server.py` on a free local port, without TLS, and check
-how it handles disconnects and malformed frames. They do not start the GUI client.
+how it handles disconnects, malformed frames, forged or replayed messages and duplicate usernames. They do not
+start the GUI client, but one test sends the messages `client.py` signs.
 `tests/test_encryption.py` checks the chat encryption helpers in `encryption.py`: round trip, wire format, and
 rejection of a tampered ciphertext or IV.
 
@@ -113,6 +114,12 @@ All below messages with `data` follow the below structure:
 ```
 `counter` is a monotonically increasing integer. All handlers of a message should track the last counter value sent by a client and reject it if the current value is not greater than the last value. This defeats replay attacks.
 The hash used for `signature` follows the SHA-256 algorithm.
+
+`server.py` checks the signature (RSA-PSS with SHA-256 and a 32-byte salt) and the counter on every message and drops
+messages that fail. Counters are remembered per public key until the server stops. Chat messages are labelled with the
+username registered in `hello`, not with the `sender` in the message, and a `hello` whose username is already in use is
+refused. Usernames are first come, first served: there are no accounts, so a name is free again once its user leaves.
+The receiving client gets the relayed text without the signature, so it still relies on the server for who sent it.
 
 #### Hello
 This message is sent when first connecting to a server to establish your public key.

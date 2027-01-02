@@ -56,11 +56,14 @@ Press Ctrl+C to stop the server. It removes the certificate it created.
 The server encrypts its private key on disk with `SERVER_KEY_PASSWORD` when that variable is set, and with a random
 password for each run otherwise.
 
+Shared files go to an `uploads` folder in the directory the server was started from. Each is stored under a random
+name and removed after one download or when the recipient declines. The link works for anyone who has it until then.
+
 ## Tests
 ```bash
 python -m unittest discover -s tests -v
 ```
-The tests serve the WebSocket handler from `server.py` on a free local port, without TLS, and check
+The tests cover file upload, one-time download and deletion, and serve the WebSocket handler from `server.py` on a free local port, without TLS, and check
 how it handles disconnects, malformed frames, forged or replayed messages and duplicate usernames. They do not
 start the GUI client, but one test sends the messages `client.py` signs.
 `tests/test_encryption.py` checks the chat encryption helpers in `encryption.py`: round trip, wire format, and

@@ -46,7 +46,11 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 # inside the upload view left the first upload unlimited.
 app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
 
-UPLOAD_FOLDER = 'uploads'
+# Absolute, because Flask resolves a relative folder against this file's directory while
+# file.save() uses the working directory: started from elsewhere, every download was a 404.
+UPLOAD_FOLDER = os.path.abspath('uploads')
+FILES_URL = "http://localhost:5001/files/"
+STORED_NAME = re.compile(r'[0-9a-f]{32}(\.[a-z0-9]{1,10})?')
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 # Set permissions to 755 (rwxr-xr-x)
@@ -64,36 +68,52 @@ def upload_file():
     if file.filename == '':
         return jsonify({"error": "No selected file"}), 400
     
-    # Validate file name
-    filename = sanitize_input(file.filename)
-    file_path = os.path.join(UPLOAD_FOLDER, filename)
-    
-    file.save(file_path)
+    # Store under a random name. The cleaned-up original name dropped the dot of the
+    # extension, could be empty, and let a second "report.pdf" replace the first one
+    # before its recipient had downloaded it.
+    extension = os.path.splitext(file.filename)[1].lower()
+    stored = secrets.token_hex(16)
+    if STORED_NAME.fullmatch(stored + extension):
+        stored += extension
+    file.save(os.path.join(UPLOAD_FOLDER, stored))
 
     # Return a URL that points to the uploaded file
-    return jsonify({"url": f"http://localhost:5001/files/{filename}"}), 200
+    return jsonify({"url": FILES_URL + stored}), 200
+
+def stored_path(filename):
+    """Path of an existing upload, or None for any name this server did not issue."""
+    if not STORED_NAME.fullmatch(filename):
+        return None
+    path = os.path.join(UPLOAD_FOLDER, filename)
+    return path if os.path.isfile(path) else None
 
 @app.route('/files/<filename>', methods=['GET'])
 def download_file(filename):
-    file_path = os.path.join(UPLOAD_FOLDER, filename)
+    file_path = stored_path(filename)
+    if file_path is None:
+        return jsonify({"status": "error", "message": "File not found"}), 404
     response = send_from_directory(UPLOAD_FOLDER, filename)
-    
-    # Clean up the file after sending it
-    @response.call_on_close
-    def cleanup_file():
-        if os.path.exists(file_path):
-            os.remove(file_path)
-    
+
+    # Clean up the file after sending it. Flask also routes HEAD here, which sends nothing.
+    if request.method == 'GET':
+        # In passthrough mode Werkzeug hands over the bare file and never runs close
+        # callbacks, so downloaded files used to stay on the server.
+        response.direct_passthrough = False
+
+        @response.call_on_close
+        def cleanup_file():
+            if os.path.exists(file_path):
+                os.remove(file_path)
+
     return response
 
 @app.route('/files/<filename>/delete', methods=['POST'])
 def delete_file(filename):
-    file_path = os.path.join(UPLOAD_FOLDER, filename)
-    if os.path.exists(file_path):
-        os.remove(file_path)
-        return jsonify({"status": "success", "message": "File deleted"}), 200
-    else:
+    file_path = stored_path(filename)
+    if file_path is None:
         return jsonify({"status": "error", "message": "File not found"}), 404
+    os.remove(file_path)
+    return jsonify({"status": "success", "message": "File deleted"}), 200
 
 def run_flask():
     # The Werkzeug debugger serves an interactive Python console on errors, so it
@@ -199,7 +219,7 @@ async def handle_client(websocket):
                 continue
             try:
                 await dispatch(websocket, data)
-            except (KeyError, TypeError, ValueError) as e:
+            except (AttributeError, KeyError, TypeError, ValueError) as e:
                 # A message with missing fields or a bad key is dropped, not fatal.
                 print(f"Ignored malformed message: {type(e).__name__}")
     except websockets.ConnectionClosed:
@@ -301,6 +321,10 @@ async def dispatch(websocket, data):
     elif data['data']['type'] == 'file_transfer':
         recipient = sanitize_input(data['data']['recipient'])
         file_url = data['data']['file_url']
+        # The recipient's client fetches this URL, so only relay links to our own uploads.
+        if not file_url.startswith(FILES_URL) or stored_path(file_url[len(FILES_URL):]) is None:
+            print("Ignored file transfer: not a file uploaded to this server")
+            return
         file_name = data['data']['file_name']
         await send_file_transfer(recipient, file_url, sender, file_name)
         print(f"File transfer from {sender} to {recipient} initiated")  # Generic log message

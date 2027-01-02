@@ -284,6 +284,24 @@ class ServerConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.listed(), ["alice"])
         await alice.close()
 
+    async def test_only_files_uploaded_here_are_offered_to_the_recipient(self):
+        alice, bob = await self.join("alice"), await self.join("bob")
+        url = server.app.test_client().post("/upload", data={
+            "file": (io.BytesIO(b"x"), "a.pdf")}, content_type="multipart/form-data").json["url"]
+
+        def offer(file_url):
+            return bob.user.signed({"type": "file_transfer", "recipient": "alice", "sender": "bob",
+                                    "file_url": file_url, "file_name": "a.pdf"})
+
+        for bad in ("http://127.0.0.1:9/admin", server.FILES_URL + "0" * 32, server.FILES_URL + "../x",
+                    url + "/delete", None):
+            await self.send_handled(bob, offer(bad))
+        await self.send_handled(bob, offer(url))
+        self.assertEqual(await self.next_of_type(alice, "file_transfer"), {
+            "type": "file_transfer", "file_url": url, "sender": "bob", "file_name": "a.pdf"})
+        await alice.close()
+        await bob.close()
+
     async def test_messages_signed_by_client_py_are_accepted(self):
         gui = client.ChatGUI.__new__(client.ChatGUI)
         gui.username, gui.user_id = "carol", "carol-id"
@@ -305,6 +323,45 @@ class FlaskConfigTests(unittest.TestCase):
         response = client.post("/upload", data={"file": (io.BytesIO(body), "big.txt")},
                                content_type="multipart/form-data")
         self.assertEqual(response.status_code, 413)
+
+
+class FileStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.http = server.app.test_client()
+
+    def upload(self, name, body):
+        response = self.http.post("/upload", data={"file": (io.BytesIO(body), name)},
+                                  content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 200)
+        return response.json["url"].removeprefix("http://localhost:5001")
+
+    def get(self, path):
+        with self.http.get(path) as response:
+            return response.status_code, response.data
+
+    def test_same_name_uploads_do_not_replace_each_other(self):
+        first, second = self.upload("report.pdf", b"one"), self.upload("report.pdf", b"two")
+        self.assertRegex(first, r"^/files/[0-9a-f]{32}\.pdf$")
+        self.assertEqual(self.get(first), (200, b"one"))
+        self.assertEqual(self.get(second), (200, b"two"))
+
+    def test_a_file_can_be_downloaded_once(self):
+        path = self.upload("a.txt", b"x")
+        self.assertEqual(self.http.head(path).status_code, 200)
+        self.assertEqual(self.get(path), (200, b"x"))
+        self.assertEqual(self.get(path)[0], 404)
+
+    def test_unusual_names_are_stored(self):
+        for name in ("....", "no extension", "x.tar.gz", "a.p/df", "r\u00e9sum\u00e9.PDF", "x." + "y" * 50):
+            with self.subTest(name=name):
+                path = self.upload(name, b"x")
+                self.assertEqual(self.get(path), (200, b"x"))
+
+    def test_delete(self):
+        path = self.upload("a.txt", b"x")
+        self.assertEqual(self.http.post(path + "/delete").status_code, 200)
+        self.assertEqual(self.http.post(path + "/delete").status_code, 404)
+        self.assertEqual(self.http.post("/files/server.key/delete").status_code, 404)
 
 
 @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
